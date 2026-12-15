@@ -40,17 +40,27 @@ def home():
     if session.get('pid') and c.execute('SELECT 1 FROM people WHERE id=? AND claimed=1',(session['pid'],)).fetchone(): return redirect('/play')
     session.pop('pid',None)
     if request.method=='POST':
-        pid=request.form.get('person',type=int)
+        name=request.form.get('name','').strip()
+        designation=request.form.get('designation','').strip()
+        wishes=[request.form.get('wish'+str(i),'').strip() for i in range(1,4)]
+        if not name or len(name)>100 or not designation or len(designation)>100 or any(not w or len(w)>160 or ' | ' in w for w in wishes): abort(400)
         c.execute('BEGIN IMMEDIATE')
-        ok=pid and c.execute('UPDATE people SET claimed=1 WHERE id=? AND claimed=0',(pid,)).rowcount==1
+        if phase()!='registration': abort(403)
+        existing=c.execute('SELECT id,claimed FROM people WHERE lower(name)=lower(?)',(name,)).fetchone()
+        if existing and existing['claimed']:
+            c.rollback()
+            return page('<section><h2>Already registered</h2><p>Use your original browser or contact Christina for help.</p><a href="/">Go back</a></section>'),409
+        if existing:
+            pid=existing['id']
+            c.execute('UPDATE people SET designation=?,wish=?,claimed=1 WHERE id=?',(designation,' | '.join(wishes),pid))
+        else:
+            pid=c.execute('INSERT INTO people(name,designation,wish,token,claimed) VALUES(?,?,?,?,1)',(name,designation,' | '.join(wishes),secrets.token_urlsafe(32))).lastrowid
         c.commit()
-        if not ok: return redirect('/')
         session.permanent=True; session['pid']=pid
         return redirect('/play')
-    rows=c.execute('SELECT id,name,designation FROM people WHERE claimed=0 ORDER BY name').fetchall()
-    if not rows: body='<p>No names are available right now. If you cannot see yours, ask Christina to reset it.</p>'
-    else: body='<p>Pick your name to join the game.</p>'+form('<select name="person" required style="font:inherit;padding:13px;border-radius:10px;width:100%;margin:7px 0"><option value="">Select your name</option>{% for r in rows %}<option value="{{r.id}}">{{r.name}}{% if r.designation %} - {{r.designation}}{% endif %}</option>{% endfor %}</select><button>Join Secret Santa</button>')+'<small>Choose carefully: once picked, your name is locked to this browser.</small>'
-    return page('<section><h2>Welcome to the celebration</h2>'+body+'</section><p style="text-align:center"><a href="/admin">Admin access</a></p>',rows=rows)
+    if phase()!='registration':
+        return page('<section><h2>Registration closed</h2><p>Use your original browser or contact Christina for help.</p></section><a href="/admin">Admin access</a>')
+    return page('<section><h2>Join the Christmas mission</h2><p>Minimum gift value ₹499.</p>'+form('<label>Full name</label><input name="name" required maxlength="100" placeholder="Full name"><label>Designation</label><input name="designation" required maxlength="100" placeholder="Designation">{% for i in range(1,4) %}<label>Gift preference {{i}}</label><textarea name="wish{{i}}" required maxlength="160" placeholder="Gift option {{i}}"></textarea>{% endfor %}<button>Join Secret Santa 🎄</button>')+'</section><p style="text-align:center"><a href="/admin">Admin access</a></p>')
 @app.route('/play',methods=['GET','POST'])
 def play():
     c=db(); p=c.execute('SELECT * FROM people WHERE id=? AND claimed=1',(session.get('pid') or 0,)).fetchone()
@@ -85,11 +95,11 @@ def admin():
             for name in request.form.get('names','').splitlines():
                 n,_,d=name.partition(',')
                 if n.strip(): c.execute('INSERT OR IGNORE INTO people(name,designation,token) VALUES(?,?,?)',(n.strip()[:100],d.strip()[:100],secrets.token_urlsafe(32)))
-        elif action=='release': c.execute('UPDATE people SET claimed=0 WHERE id=?',(request.form.get('id',type=int),))
+        elif action=='release' and phase()=='registration': c.execute('UPDATE people SET claimed=0 WHERE id=?',(request.form.get('id',type=int),))
         elif action=='delete' and phase()=='registration': c.execute('DELETE FROM people WHERE id=?',(request.form.get('id',type=int),))
         elif action=='draw' and phase()=='registration':
             rows=c.execute('SELECT id FROM people').fetchall()
-            if len(rows)<2 or c.execute('SELECT COUNT(*) FROM people WHERE wish IS NULL').fetchone()[0]: abort(400,'At least two employees and all registrations required.')
+            if len(rows)<2 or c.execute('SELECT COUNT(*) FROM people WHERE wish IS NULL OR claimed=0').fetchone()[0]: abort(400,'At least two employees and all registrations required.')
             ids=[r[0] for r in rows]; random.SystemRandom().shuffle(ids)
             for i,p in enumerate(ids): c.execute('UPDATE people SET recipient=? WHERE id=?',(ids[(i+1)%len(ids)],p))
             c.execute("UPDATE settings SET phase='reveal'")
