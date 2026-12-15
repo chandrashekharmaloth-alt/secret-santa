@@ -4,7 +4,7 @@ from zoneinfo import ZoneInfo
 from flask import Flask, request, session, redirect, render_template_string, abort, g
 app=Flask(__name__)
 app.secret_key=os.environ['SECRET_KEY']
-app.config.update(SESSION_COOKIE_HTTPONLY=True,SESSION_COOKIE_SECURE=True,SESSION_COOKIE_SAMESITE='Lax')
+app.config.update(SESSION_COOKIE_HTTPONLY=True,SESSION_COOKIE_SECURE=True,SESSION_COOKIE_SAMESITE='Lax',PERMANENT_SESSION_LIFETIME=60*60*24*45)
 DB=os.environ.get('DB_PATH','/data/santa.db')
 ADMIN=os.environ['ADMIN_PASSWORD']
 def db():
@@ -12,7 +12,10 @@ def db():
         os.makedirs(os.path.dirname(os.path.abspath(DB)),exist_ok=True)
         g.db=sqlite3.connect(DB,timeout=20)
         g.db.row_factory=sqlite3.Row
-        g.db.executescript("CREATE TABLE IF NOT EXISTS people(id INTEGER PRIMARY KEY,name TEXT UNIQUE,token TEXT UNIQUE,age INTEGER,wish TEXT,recipient INTEGER,ready INTEGER DEFAULT 0); CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY,phase TEXT); INSERT OR IGNORE INTO settings VALUES(1,'registration');")
+        g.db.executescript("CREATE TABLE IF NOT EXISTS people(id INTEGER PRIMARY KEY,name TEXT UNIQUE,token TEXT UNIQUE,age INTEGER,wish TEXT,recipient INTEGER,ready INTEGER DEFAULT 0,designation TEXT DEFAULT '',claimed INTEGER DEFAULT 0); CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY,phase TEXT); INSERT OR IGNORE INTO settings VALUES(1,'registration');")
+        cols=[r[1] for r in g.db.execute('PRAGMA table_info(people)')]
+        for col,ddl in (('designation',"TEXT DEFAULT ''"),('claimed','INTEGER DEFAULT 0')):
+            if col not in cols: g.db.execute('ALTER TABLE people ADD COLUMN %s %s'%(col,ddl)); g.db.commit()
     return g.db
 @app.teardown_appcontext
 def close(e):
@@ -31,9 +34,39 @@ def page(content,**kw):
     return render_template_string(BASE.replace('CONTENT',content),csrf=csrf(),**kw)
 def form(body):
     return '<form method="post"><input type="hidden" name="csrf" value="{{csrf}}">'+body+'</form>'
-@app.route('/')
+@app.route('/',methods=['GET','POST'])
 def home():
-    return page('<section><h2>Welcome to the celebration</h2><p>Registration: December 16 · Reveal: December 17</p><p>Use your personal invitation link from Christina to join the game.</p><a href="/admin">Admin access</a></section>')
+    c=db()
+    if session.get('pid') and c.execute('SELECT 1 FROM people WHERE id=? AND claimed=1',(session['pid'],)).fetchone(): return redirect('/play')
+    session.pop('pid',None)
+    if request.method=='POST':
+        pid=request.form.get('person',type=int)
+        c.execute('BEGIN IMMEDIATE')
+        ok=pid and c.execute('UPDATE people SET claimed=1 WHERE id=? AND claimed=0',(pid,)).rowcount==1
+        c.commit()
+        if not ok: return redirect('/')
+        session.permanent=True; session['pid']=pid
+        return redirect('/play')
+    rows=c.execute('SELECT id,name,designation FROM people WHERE claimed=0 ORDER BY name').fetchall()
+    if not rows: body='<p>No names are available right now. If you cannot see yours, ask Christina to reset it.</p>'
+    else: body='<p>Pick your name to join the game.</p>'+form('<select name="person" required style="font:inherit;padding:13px;border-radius:10px;width:100%;margin:7px 0"><option value="">Select your name</option>{% for r in rows %}<option value="{{r.id}}">{{r.name}}{% if r.designation %} - {{r.designation}}{% endif %}</option>{% endfor %}</select><button>Join Secret Santa</button>')+'<small>Choose carefully: once picked, your name is locked to this browser.</small>'
+    return page('<section><h2>Welcome to the celebration</h2>'+body+'</section><p style="text-align:center"><a href="/admin">Admin access</a></p>',rows=rows)
+@app.route('/play',methods=['GET','POST'])
+def play():
+    c=db(); p=c.execute('SELECT * FROM people WHERE id=? AND claimed=1',(session.get('pid') or 0,)).fetchone()
+    if not p: return redirect('/')
+    if request.method=='POST':
+        c.execute('BEGIN IMMEDIATE')
+        if phase()=='registration':
+            age=request.form.get('age',type=int); wish=request.form.get('wish','').strip()
+            if age is None or not 1<=age<=120 or not wish or len(wish)>500: abort(400)
+            c.execute('UPDATE people SET age=?,wish=? WHERE id=?',(age,wish,p['id']))
+        elif request.form.get('ready')=='yes': c.execute('UPDATE people SET ready=1 WHERE id=?',(p['id'],))
+        c.commit(); return redirect('/play')
+    if phase()=='registration':
+        return page('<section><h2>Hello, {{p.name}}!</h2><p>Tell Santa what you would love to receive. Minimum gift value ₹499.</p>'+form('<input name="age" type="number" min="1" max="120" required placeholder="Age" value="{{p.age or \'\'}}"><textarea name="wish" required maxlength="500" placeholder="Your wishlist">{{p.wish or \'\'}}</textarea><button>Save my wishlist</button>')+'{% if p.wish %}<p>Registration saved. Come back to this same link on reveal day!</p>{% endif %}</section>',p=p)
+    target=c.execute('SELECT name,wish FROM people WHERE id=?',(p['recipient'],)).fetchone()
+    return page('<section><h2>Hello, {{p.name}}!</h2><details><summary>🎁 Open your secret assignment</summary><div><h2>{{target.name}}</h2><p>Wishlist: {{target.wish}}</p><p>Keep your identity a secret!</p></div></details>'+form('<button name="ready" value="yes">My gift is ready</button>')+'{% if p.ready %}<p>Gift readiness confirmed!</p>{% endif %}</section>',p=p,target=target)
 @app.route('/admin',methods=['GET','POST'])
 def admin():
     if not session.get('admin'):
@@ -49,7 +82,10 @@ def admin():
         c.execute('BEGIN IMMEDIATE')
         if action=='add' and phase()=='registration':
             for name in request.form.get('names','').splitlines():
-                if name.strip(): c.execute('INSERT OR IGNORE INTO people(name,token) VALUES(?,?)',(name.strip()[:100],secrets.token_urlsafe(32)))
+                n,_,d=name.partition(',')
+                if n.strip(): c.execute('INSERT OR IGNORE INTO people(name,designation,token) VALUES(?,?,?)',(n.strip()[:100],d.strip()[:100],secrets.token_urlsafe(32)))
+        elif action=='release': c.execute('UPDATE people SET claimed=0 WHERE id=?',(request.form.get('id',type=int),))
+        elif action=='delete' and phase()=='registration': c.execute('DELETE FROM people WHERE id=?',(request.form.get('id',type=int),))
         elif action=='draw' and phase()=='registration':
             rows=c.execute('SELECT id FROM people').fetchall()
             if len(rows)<2 or c.execute('SELECT COUNT(*) FROM people WHERE wish IS NULL').fetchone()[0]: abort(400,'At least two employees and all registrations required.')
@@ -60,23 +96,7 @@ def admin():
         c.commit()
         return redirect('/admin')
     rows=c.execute('SELECT * FROM people ORDER BY name').fetchall()
-    return page('<section><h2>Admin dashboard</h2><p>Phase: {{phase}}</p>'+form('<textarea name="names" placeholder="One employee name per line"></textarea><button name="action" value="add">Add employees</button>')+form('<button name="action" value="draw">Lock registrations & reveal assignments</button>')+'<p>Only draw once everyone has registered. Share each private link individually.</p>{% for p in rows %}<section><b>{{p.name}}</b> · {{ "Registered" if p.wish else "Pending" }} · {{ "Gift ready" if p.ready else "Not ready" }}<p><a href="{{request.url_root}}join/{{p.token}}">{{request.url_root}}join/{{p.token}}</a></p></section>{% endfor %}'+form('<button name="action" value="logout">Sign out</button>')+'</section>',rows=rows,phase=phase())
-@app.route('/join/<token>',methods=['GET','POST'])
-def join(token):
-    c=db(); p=c.execute('SELECT * FROM people WHERE token=?',(token,)).fetchone()
-    if not p: abort(404)
-    if request.method=='POST':
-        c.execute('BEGIN IMMEDIATE')
-        if phase()=='registration':
-            age=request.form.get('age',type=int); wish=request.form.get('wish','').strip()
-            if age is None or not 1<=age<=120 or not wish or len(wish)>500: abort(400)
-            c.execute('UPDATE people SET age=?,wish=? WHERE id=?',(age,wish,p['id']))
-        elif request.form.get('ready')=='yes': c.execute('UPDATE people SET ready=1 WHERE id=?',(p['id'],))
-        c.commit(); return redirect(request.path)
-    if phase()=='registration':
-        return page('<section><h2>Hello, {{p.name}}!</h2><p>Tell Santa what you would love to receive. Minimum gift value ₹499.</p>'+form('<input name="age" type="number" min="1" max="120" required placeholder="Age" value="{{p.age or \'\'}}"><textarea name="wish" required maxlength="500" placeholder="Your wishlist">{{p.wish or \'\'}}</textarea><button>Save my wishlist</button>')+'{% if p.wish %}<p>Registration saved. Keep this link for reveal day!</p>{% endif %}</section>',p=p)
-    target=c.execute('SELECT name,wish FROM people WHERE id=?',(p['recipient'],)).fetchone()
-    return page('<section><h2>Hello, {{p.name}}!</h2><details><summary>🎁 Open your secret assignment</summary><div><h2>{{target.name}}</h2><p>Wishlist: {{target.wish}}</p><p>Keep your identity a secret!</p></div></details>'+form('<button name="ready" value="yes">My gift is ready</button>')+'{% if p.ready %}<p>Gift readiness confirmed!</p>{% endif %}</section>',p=p,target=target)
+    return page('<section><h2>Admin dashboard</h2><p>Phase: {{phase}}</p><p>Share this one link with everyone: <a href="{{request.url_root}}">{{request.url_root}}</a></p>'+form('<textarea name="names" placeholder="One per line: Name, Designation"></textarea><button name="action" value="add">Add employees</button>')+form('<button name="action" value="draw">Lock registrations & reveal assignments</button>')+'<p>Only draw once everyone has registered.</p>{% for p in rows %}<section><b>{{p.name}}</b>{% if p.designation %} · {{p.designation}}{% endif %}<br>{{ "Joined" if p.claimed else "Not joined" }} · {{ "Registered" if p.wish else "Pending" }} · {{ "Gift ready" if p.ready else "Not ready" }}'+'<form method="post" style="display:flex;gap:8px"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="id" value="{{p.id}}"><button name="action" value="release">Reset join</button>{% if phase=="registration" %}<button name="action" value="delete">Remove</button>{% endif %}</form></section>{% endfor %}'+form('<button name="action" value="logout">Sign out</button>')+'</section>',rows=rows,phase=phase())
 @app.after_request
 def headers(response):
     response.headers['Cache-Control']='no-store'
